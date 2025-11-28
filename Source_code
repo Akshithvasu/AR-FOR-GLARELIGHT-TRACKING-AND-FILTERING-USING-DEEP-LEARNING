@@ -1,0 +1,753 @@
+import cv2
+import numpy as np
+import csv
+from pykalman import KalmanFilter
+import torch
+import os
+import matplotlib.pyplot as plt
+from IPython.display import clear_output
+
+kalman_filters = {}
+track_history = {}
+frame_number = 0
+next_track_id = 1
+track_quality = {}
+current_states = {}
+
+class RefinedGlareFilter:
+    def __init__(self):
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        self.frame_number = 0
+        self.high_intensity_threshold = 200
+        self.glare_min_area = 1
+        self.ray_masking_strength = 0.3
+        self.ray_blur_radius = 25
+
+        self.colors = {
+            'high_glare': (0, 0, 255),
+            'headlight': (0, 255, 0),
+            'filtered': (255, 0, 255),
+        }
+
+    def enhanced_ray_suppression_fft(self, gray):
+        f = np.fft.fft2(gray)
+        fshift = np.fft.fftshift(f)
+
+        rows, cols = gray.shape
+        crow, ccol = rows//2, cols//2
+
+        mask = np.ones((rows, cols), dtype=np.float32)
+
+        mask[crow-30:crow+30, :] = 0.1
+        mask[:, ccol-30:ccol+30] = 0.1
+
+        y, x = np.ogrid[:rows, :cols]
+        center_dist = np.sqrt((x - ccol)**2 + (y - crow)**2)
+
+        for angle in np.linspace(0, np.pi, 8):
+            cos_a, sin_a = np.cos(angle), np.sin(angle)
+            line_dist = np.abs((x - ccol) * sin_a - (y - crow) * cos_a)
+            ray_mask = (line_dist < 5) & (center_dist > 20) & (center_dist < min(rows, cols)//3)
+            mask[ray_mask] *= 0.1
+
+        fshift = fshift * mask
+        f_ishift = np.fft.ifftshift(fshift)
+        img_back = np.fft.ifft2(f_ishift)
+        img_back = np.abs(img_back)
+
+        return cv2.normalize(img_back, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+
+    def detect_high_intensity_glare_only(self, frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray_no_rays = self.enhanced_ray_suppression_fft(gray)
+
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(16,16))
+        gray_enhanced = clahe.apply(gray_no_rays)
+
+        blurred_small = cv2.GaussianBlur(gray_enhanced, (5, 5), 0)
+        thresh_small = cv2.threshold(blurred_small, self.high_intensity_threshold, 255, cv2.THRESH_BINARY)[1]
+
+        blurred_medium = cv2.GaussianBlur(gray_enhanced, (9, 9), 0)
+        thresh_medium = cv2.threshold(blurred_medium, self.high_intensity_threshold, 255, cv2.THRESH_BINARY)[1]
+
+        blurred_large = cv2.GaussianBlur(gray_enhanced, (15, 15), 0)
+        thresh_large = cv2.threshold(blurred_large, self.high_intensity_threshold, 255, cv2.THRESH_BINARY)[1]
+
+        thresh_combined = cv2.bitwise_or(
+            cv2.bitwise_or(thresh_small, thresh_medium), thresh_large
+        )
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        mask_bright_white = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([180, 30, 255]))
+
+        final_mask = cv2.bitwise_or(thresh_combined, mask_bright_white)
+
+        kernel_small = np.ones((2, 2), np.uint8)
+        final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_OPEN, kernel_small)
+
+        return final_mask, gray_enhanced, hsv
+
+    def create_detection_from_contour(self, contour, hsv_frame, gray_frame):
+        x, y, w, h = cv2.boundingRect(contour)
+        center_x = x + w/2
+        center_y = y + h/2
+        area = cv2.contourArea(contour)
+
+        roi_gray = gray_frame[y:y+h, x:x+w]
+        roi_hsv = hsv_frame[y:y+h, x:x+w]
+
+        if roi_gray.size > 0:
+            mean_val = np.mean(roi_gray)
+            max_val = np.max(roi_gray)
+        else:
+            mean_val = 0
+            max_val = 0
+
+        if roi_hsv.size > 0:
+            mean_sat = np.mean(roi_hsv[:,:,1])
+        else:
+            mean_sat = 0
+
+        if roi_gray.size > 0:
+            try:
+                weights = roi_gray.astype(np.float32)
+                total_weight = np.sum(weights)
+                if total_weight > 0:
+                    y_coords, x_coords = np.indices(weights.shape)
+                    weighted_x = np.sum(x_coords * weights) / total_weight
+                    weighted_y = np.sum(y_coords * weights) / total_weight
+                    precise_x = x + weighted_x
+                    precise_y = y + weighted_y
+                else:
+                    precise_x, precise_y = center_x, center_y
+            except:
+                precise_x, precise_y = center_x, center_y
+        else:
+            precise_x, precise_y = center_x, center_y
+
+        is_high_intensity_glare = max_val > self.high_intensity_threshold
+        light_type = 'high_intensity_glare' if is_high_intensity_glare else 'bright_light'
+
+        return {
+            'center': (center_x, center_y),
+            'precise_center': (precise_x, precise_y),
+            'size': (w, h),
+            'area': area,
+            'intensity': mean_val,
+            'max_intensity': max_val,
+            'saturation': mean_sat,
+            'is_high_intensity_glare': is_high_intensity_glare,
+            'light_type': light_type
+        }
+
+    def detect_ray_patterns(self, frame, glare_center, glare_size):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape
+        cx, cy = int(glare_center[0]), int(glare_center[1])
+
+        ray_mask = np.zeros((h, w), dtype=np.float32)
+
+        max_ray_length = min(w, h) // 2
+
+        angles = np.linspace(0, 2*np.pi, 16, endpoint=False)
+
+        for angle in angles:
+            dx = np.cos(angle)
+            dy = np.sin(angle)
+
+            for length in range(10, max_ray_length, 2):
+                x = int(cx + dx * length)
+                y = int(cy + dy * length)
+
+                if 0 <= x < w and 0 <= y < h:
+                    pixel_intensity = gray[y, x]
+
+                    if pixel_intensity > 120:
+                        ray_strength = max(0, (pixel_intensity - 120) / 135.0)
+                        ray_width = max(1, int(length * 0.02))
+
+                        cv2.line(ray_mask, (cx, cy), (x, y), ray_strength, ray_width)
+                    else:
+                        break
+
+        return ray_mask
+
+    def create_contour_based_mask(self, frame, detection, contour):
+        h, w = frame.shape[:2]
+
+        contour_mask = np.zeros((h, w), dtype=np.float32)
+
+        if contour is not None:
+             cv2.fillPoly(contour_mask, [contour], 1.0)
+        else:
+            cx, cy = int(detection['center'][0]), int(detection['center'][1])
+            gw, gh = int(detection['size'][0]), int(detection['size'][1])
+            gw = max(5, gw)
+            gh = max(5, gh)
+            cv2.ellipse(contour_mask, (cx, cy), (gw//2, gh//2), 0, 0, 360, 1.0, -1)
+
+
+        intensity = detection.get('max_intensity', 0)
+        cx, cy = detection['center']
+        glare_w, glare_h = detection['size']
+
+        distance_transform = cv2.distanceTransform(
+            (contour_mask > 0).astype(np.uint8),
+            cv2.DIST_L2, 5
+        )
+
+        if np.max(distance_transform) > 0:
+            distance_transform = distance_transform / np.max(distance_transform)
+
+        intensity_factor = (intensity - self.high_intensity_threshold) / (255 - self.high_intensity_threshold)
+        intensity_factor = np.clip(intensity_factor, 0, 1)
+
+        core_mask = contour_mask.copy()
+        core_strength = 0.5 + intensity_factor * 0.2
+
+        dilation_size = max(3, int((glare_w + glare_h) * 0.1))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation_size, dilation_size))
+        dilated_mask = cv2.dilate(contour_mask.astype(np.uint8), kernel, iterations=2).astype(np.float32)
+        near_field_mask = dilated_mask - contour_mask
+        near_field_strength = 0.3 + intensity_factor * 0.15
+
+        ray_mask = self.detect_ray_patterns(frame, (cx, cy), (glare_w, glare_h))
+        ray_strength = 0.2 + intensity_factor * 0.1
+
+        final_mask = np.zeros((h, w), dtype=np.float32)
+
+        final_mask = np.maximum(final_mask, core_mask * core_strength)
+
+        final_mask = np.maximum(final_mask, near_field_mask * near_field_strength)
+
+        final_mask = np.maximum(final_mask, ray_mask * ray_strength)
+
+        return final_mask
+
+    def create_ray_subframe_mask(self, frame, detection, contour):
+        h, w = frame.shape[:2]
+
+        intensity = detection.get('max_intensity', 0)
+        cx, cy = int(detection['center'][0]), int(detection['center'][1])
+        glare_w, glare_h = detection['size']
+
+        intensity_factor = (intensity - self.high_intensity_threshold) / (255 - self.high_intensity_threshold)
+        intensity_factor = np.clip(intensity_factor, 0, 1)
+
+        subframe_multiplier = 3.0 + intensity_factor * 2.0
+        subframe_w = int(max(glare_w, glare_h) * subframe_multiplier)
+        subframe_h = int(max(glare_w, glare_h) * subframe_multiplier)
+
+        subframe_w = max(80, min(subframe_w, w//2))
+        subframe_h = max(80, min(subframe_h, h//2))
+
+        x1_sub = max(0, cx - subframe_w//2)
+        y1_sub = max(0, cy - subframe_h//2)
+        x2_sub = min(w, cx + subframe_w//2)
+        y2_sub = min(h, cy + subframe_h//2)
+
+        ray_mask = np.zeros((h, w), dtype=np.float32)
+
+        if y2_sub > y1_sub and x2_sub > x1_sub:
+            subframe = frame[y1_sub:y2_sub, x1_sub:x2_sub]
+            subframe_gray = cv2.cvtColor(subframe, cv2.COLOR_BGR2GRAY)
+
+            if subframe_gray.size > 0:
+                local_cx = cx - x1_sub
+                local_cy = cy - y1_sub
+
+                edges = cv2.Canny(subframe_gray, 50, 150)
+
+                lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=30, minLineLength=20, maxLineGap=10)
+
+                if lines is not None:
+                    for line in lines:
+                        x1_line, y1_line, x2_line, y2_line = line[0]
+
+                        p1 = np.array([x1_line, y1_line])
+                        p2 = np.array([x2_line, y2_line])
+                        p3 = np.array([local_cx, local_cy])
+
+                        if np.linalg.norm(p2-p1) == 0: continue
+
+                        dist_to_line = np.linalg.norm(np.cross(p2-p1, p1-p3)) / np.linalg.norm(p2-p1)
+
+                        if dist_to_line < 15:
+                            global_x1 = x1_line + x1_sub
+                            global_y1 = y1_line + y1_sub
+                            global_x2 = x2_line + x1_sub
+                            global_y2 = y2_line + y1_sub
+
+                            mask_line = np.zeros_like(subframe_gray, dtype=np.uint8)
+                            cv2.line(mask_line, (x1_line, y1_line), (x2_line, y2_line), 255, 2)
+
+                            mean_val, _, _, _ = cv2.mean(subframe_gray, mask=mask_line)
+
+                            if mean_val > 70:
+                                ray_strength = (mean_val - 70) / 185.0
+                                ray_strength = np.clip(ray_strength, 0, 0.6)
+                                cv2.line(ray_mask, (global_x1, global_y1), (global_x2, global_y2), ray_strength, 4)
+
+        ray_mask = cv2.GaussianBlur(ray_mask, (21, 21), 0)
+
+        return ray_mask
+
+    def apply_subframe_ray_masking(self, frame, high_intensity_detections, detection_contours):
+        if not high_intensity_detections:
+            return frame
+
+        filtered_frame = self.apply_contour_ray_masking(frame, high_intensity_detections, detection_contours)
+
+        master_ray_mask = np.zeros(frame.shape[:2], dtype=np.float32)
+
+        for i, detection in enumerate(high_intensity_detections):
+            if not detection.get('is_high_intensity_glare', False):
+                continue
+
+            contour = detection_contours[i] if i < len(detection_contours) else None
+            if contour is None: continue 
+
+            ray_mask = self.create_ray_subframe_mask(frame, detection, contour)
+            master_ray_mask = np.maximum(master_ray_mask, ray_mask)
+
+        if np.any(master_ray_mask > 0):
+            ray_filtered_frame = filtered_frame.astype(np.float32)
+
+            ray_tint_color = np.array([75, 80, 85], dtype=np.float32)
+
+            for channel in range(3):
+                ray_darkening = master_ray_mask * 0.8
+                ray_tinting = master_ray_mask * 0.3
+
+                ray_filtered_frame[:, :, channel] = (
+                    ray_filtered_frame[:, :, channel] * (1 - ray_darkening) +
+                    ray_tint_color[channel] * ray_tinting
+                )
+
+            filtered_frame = np.clip(ray_filtered_frame, 0, 255).astype(np.uint8)
+
+        return filtered_frame
+
+    def apply_contour_ray_masking(self, frame, high_intensity_detections, detection_contours):
+        if not high_intensity_detections:
+            return frame
+
+        filtered_frame = frame.copy().astype(np.float32)
+        master_mask = np.zeros(frame.shape[:2], dtype=np.float32)
+
+        for i, detection in enumerate(high_intensity_detections):
+            if not detection.get('is_high_intensity_glare', False):
+                continue
+
+            contour = detection_contours[i] if i < len(detection_contours) else None
+            if contour is None: continue
+
+            detection_mask = self.create_contour_based_mask(frame, detection, contour)
+            master_mask = np.maximum(master_mask, detection_mask)
+
+        if np.any(master_mask > 0):
+            mask_light_blur = cv2.GaussianBlur(master_mask, (15, 15), 0)
+            mask_heavy_blur = cv2.GaussianBlur(master_mask, (35, 35), 0)
+
+            combined_mask = master_mask * 0.4 + mask_light_blur * 0.4 + mask_heavy_blur * 0.2
+
+            overlay_color = np.array([75, 80, 85], dtype=np.float32)
+
+            for channel in range(3):
+                darkening_factor = combined_mask * 0.9
+                overlay_factor = combined_mask * 0.4
+
+                filtered_frame[:, :, channel] = (
+                    filtered_frame[:, :, channel] * (1 - darkening_factor) +
+                    overlay_color[channel] * overlay_factor
+                )
+
+        return np.clip(filtered_frame, 0, 255).astype(np.uint8)
+
+def detect_high_intensity_glare_simplified(frame, detector):
+    mask, gray, hsv_frame = detector.detect_high_intensity_glare_only(frame)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    current_detections = []
+    detection_contours = []
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+
+        if area < detector.glare_min_area:
+            continue
+
+        detection = detector.create_detection_from_contour(cnt, hsv_frame, gray)
+
+        if detection.get('is_high_intensity_glare', False):
+            is_duplicate = False
+            for i, existing in enumerate(current_detections):
+                distance = np.sqrt((detection['center'][0] - existing['center'][0])**2 +
+                                  (detection['center'][1] - existing['center'][1])**2)
+                if distance < 15:
+                    is_duplicate = True
+                    if detection.get('max_intensity', 0) > existing.get('max_intensity', 0):
+                        current_detections.pop(i)
+                        detection_contours.pop(i)
+                        is_duplicate = False
+                    break
+
+            if not is_duplicate:
+                current_detections.append(detection)
+                detection_contours.append(cnt)
+
+    return current_detections, detection_contours, mask, gray
+
+def clean_old_tracks():
+    global kalman_filters, track_history, track_quality, frame_number, current_states
+
+    tracks_to_remove = []
+    grace_period_frames = 15
+
+    for track_id, last_seen_frame in list(track_quality.items()):
+        if frame_number - last_seen_frame > grace_period_frames:
+            tracks_to_remove.append(track_id)
+
+    for track_id in tracks_to_remove:
+        if track_id in kalman_filters:
+            del kalman_filters[track_id]
+        if track_id in track_history:
+            del track_history[track_id]
+        if track_id in track_quality:
+            del track_quality[track_id]
+        if track_id in current_states:
+            del current_states[track_id]
+
+def create_side_by_side_frame(original_frame, filtered_frame, frame_number, high_glare_count, total_frames):
+    height, width = original_frame.shape[:2]
+    combined_frame = np.zeros((height, width * 2, 3), dtype=np.uint8)
+
+    combined_frame[:, :width] = original_frame
+    combined_frame[:, width:] = filtered_frame
+
+    text_x_offset = width + 10
+
+    info_texts = [
+        f'Frame: {frame_number}/{total_frames}',
+        f'High Intensity Glare (>200): {high_glare_count}',
+        'Original | Detected-Mask' # UPDATED TEXT
+    ]
+
+    for i, text in enumerate(info_texts):
+        y_pos = 25 + i * 25
+        cv2.putText(combined_frame, text, (text_x_offset, y_pos),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+    cv2.line(combined_frame, (width, 0), (width, height), (255, 255, 255), 2)
+
+    return combined_frame
+
+def main():
+    global frame_number, next_track_id, current_states, track_history, track_quality
+
+    detector = RefinedGlareFilter()
+
+    input_file = '/content/drive/MyDrive/capstone/VID-20250914-WA0004.mp4'#Change Input Video
+    output_file = '/content/drive/MyDrive/capstone/output(3).mp4' # Changed output name
+    csv_file = '/content/drive/MyDrive/capstone/high_intensity_glare_tracking_kf_accel_detect.csv' # Changed csv name
+
+    if not os.path.exists(input_file):
+        print(f"Error: Input file {input_file} not found!")
+        return
+
+    try:
+        with open(csv_file, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Frame', 'Track_ID', 'Center_X', 'Center_Y', 'Precise_X', 'Precise_Y',
+                            'Width', 'Height', 'Area', 'Intensity', 'Max_Intensity', 'Saturation',
+                            'Light_Type', 'Is_High_Intensity_Glare', 'Ray_Masking_Applied',
+                            'Predicted_X', 'Predicted_Y', 'Tracking_Error'])
+
+            cap = cv2.VideoCapture(input_file)
+            if not cap.isOpened():
+                print("Error: Could not open video file.")
+                return
+
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+            print(f"Video info: {width}x{height}, {fps} FPS, {total_frames} frames")
+            print(f"Focusing on high intensity glare (>{detector.high_intensity_threshold})")
+
+            target_width, target_height = 640, 384
+
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            out = cv2.VideoWriter(output_file, fourcc, fps, (target_width * 2, target_height))
+
+            if not out.isOpened():
+                print(f"ERROR: Could not initialize VideoWriter with mp4v codec!")
+                fourcc = cv2.VideoWriter_fourcc(*'XVID')
+                out_avi = output_file.replace('.mp4', '.avi')
+                out = cv2.VideoWriter(out_avi, fourcc, fps, (target_width * 2, target_height))
+                output_file = out_avi
+
+                if not out.isOpened():
+                    print("CRITICAL ERROR: Cannot initialize video writer!")
+                    cap.release()
+                    return
+
+            print(f"Video writer initialized: {target_width * 2}x{target_height} at {fps} FPS")
+            print(f"Output: {output_file}")
+
+            detection_stats = {'total_high_intensity': 0, 'frames_with_glare': 0}
+            processing_times = []
+
+            dt = 1.0 / fps if fps > 0 else 1.0 / 30.0
+
+            while cap.isOpened():
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                start_time = cv2.getTickCount()
+                frame_number += 1
+
+                if frame_number % 50 == 0:
+                    print(f"Processing frame {frame_number}...")
+
+                frame_resized = cv2.resize(frame, (target_width, target_height))
+
+                current_detections, detection_contours, mask, curr_gray = detect_high_intensity_glare_simplified(frame_resized, detector)
+
+                filtered_frame = detector.apply_subframe_ray_masking(frame_resized,
+                                                                   current_detections,
+                                                                   detection_contours)
+
+                predictions = {}
+                for track_id, kf in kalman_filters.items():
+                    try:
+                        (current_mean, current_cov) = current_states[track_id]
+                        pred_state = kf.transition_matrices @ current_mean
+                        predictions[track_id] = pred_state[:2]
+                    except Exception as e:
+                        print(f"Error predicting track {track_id} for matching: {e}")
+
+                if current_detections:
+                    detection_stats['frames_with_glare'] += 1
+                detection_stats['total_high_intensity'] += len(current_detections)
+
+                detection_centers = []
+                for i, det in enumerate(current_detections):
+                    cx, cy = det['center']
+                    w, h = det['size']
+                    detection_centers.append({'pos': (cx, cy), 'w': w, 'h': h, 'det_info': det, 'original_index': i})
+
+
+                matched_indices = [-1] * len(kalman_filters)
+                unmatched_detections = list(range(len(detection_centers)))
+                track_ids = list(kalman_filters.keys())
+
+                cost_matrix = np.full((len(track_ids), len(detection_centers)), float('inf'))
+
+                for i, track_id in enumerate(track_ids):
+                     if track_id in predictions:
+                         pred_pos = predictions[track_id]
+                         for j, det_center in enumerate(detection_centers):
+                              dist = np.hypot(det_center['pos'][0] - pred_pos[0], det_center['pos'][1] - pred_pos[1])
+                              if dist < 80:
+                                   cost_matrix[i, j] = dist
+
+                assigned_tracks = set()
+                assigned_dets = set()
+                matches = {}
+
+                if cost_matrix.size > 0:
+                    while np.min(cost_matrix) != float('inf'):
+                        row, col = np.unravel_index(np.argmin(cost_matrix, axis=None), cost_matrix.shape)
+                        track_id = track_ids[row]
+                        det_idx = col
+
+                        if track_id not in assigned_tracks and det_idx not in assigned_dets:
+                            matches[track_id] = det_idx
+                            assigned_tracks.add(track_id)
+                            assigned_dets.add(det_idx)
+
+                        cost_matrix[row, :] = float('inf')
+                        cost_matrix[:, col] = float('inf')
+
+                for track_id, det_idx in matches.items():
+                    kf = kalman_filters[track_id]
+                    det_data = detection_centers[det_idx]
+                    det_info = det_data['det_info']
+                    cx, cy = det_data['pos']
+
+                    z = np.ma.masked_invalid(np.array([cx, cy]))
+                    pred_xy = predictions.get(track_id, (0, 0))
+                    error = np.hypot(cx - pred_xy[0], cy - pred_xy[1])
+
+                    try:
+                        (current_mean, current_cov) = current_states[track_id]
+                        (filtered_state, filtered_cov) = kf.filter_update(
+                            current_mean,
+                            current_cov,
+                            observation=z
+                        )
+                        current_states[track_id] = (filtered_state, filtered_cov)
+
+                        track_history.setdefault(track_id, []).append(det_info)
+                        if len(track_history[track_id]) > 15:
+                            track_history[track_id].pop(0)
+
+                        writer.writerow([
+                            frame_number, track_id, cx, cy,
+                            det_info['precise_center'][0], det_info['precise_center'][1],
+                            det_info['size'][0], det_info['size'][1], det_info['area'],
+                            det_info.get('intensity', 0), det_info.get('max_intensity', 0),
+                            det_info.get('saturation', 0), det_info.get('light_type', 'unknown'),
+                            det_info.get('is_high_intensity_glare', False), True,
+                            pred_xy[0], pred_xy[1], error
+                        ])
+
+                        track_quality[track_id] = frame_number
+
+                    except Exception as e:
+                        print(f"Kalman filter update error for track {track_id}: {e}")
+                        track_quality[track_id] = frame_number
+                        continue
+
+                for track_id in track_ids:
+                    if track_id not in assigned_tracks and track_id in current_states:
+                         try:
+                             (current_mean, current_cov) = current_states[track_id]
+                             # Predict next state based on current state and store it
+                             pred_state = kf.transition_matrices @ current_mean
+                             pred_cov = (kf.transition_matrices @ current_cov @ kf.transition_matrices.T) + kf.transition_covariance
+                             current_states[track_id] = (pred_state, pred_cov)
+                         except Exception as e:
+                              print(f"Error coasting track {track_id}: {e}")
+
+
+                for det_idx in range(len(detection_centers)):
+                     if det_idx not in assigned_dets:
+                        det_data = detection_centers[det_idx]
+                        det_info = det_data['det_info']
+                        cx, cy = det_data['pos']
+                        try:
+                            dt_ = dt
+
+                            transition_matrix = np.array([
+                                [1, 0, dt_, 0, 0.5*dt_**2, 0],
+                                [0, 1, 0, dt_, 0, 0.5*dt_**2],
+                                [0, 0, 1, 0, dt_, 0],
+                                [0, 0, 0, 1, 0, dt_],
+                                [0, 0, 0, 0, 1, 0],
+                                [0, 0, 0, 0, 0, 1]
+                            ])
+
+                            observation_matrix = np.array([
+                                [1, 0, 0, 0, 0, 0],
+                                [0, 1, 0, 0, 0, 0]
+                            ])
+
+                            initial_state = [cx, cy, 0, 0, 0, 0]
+                            initial_covariance = np.eye(6) * 100
+
+                            transition_cov = np.diag([0.1, 0.1, 1.0, 1.0, 10.0, 10.0])
+                            observation_cov = np.eye(2) * 5
+
+                            kalman_filters[next_track_id] = KalmanFilter(
+                                transition_matrices=transition_matrix,
+                                observation_matrices=observation_matrix,
+                                transition_covariance=transition_cov,
+                                observation_covariance=observation_cov,
+                                initial_state_mean=initial_state,
+                                initial_state_covariance=initial_covariance
+                            )
+
+                            current_states[next_track_id] = (np.array(initial_state), initial_covariance)
+                            track_history[next_track_id] = [det_info]
+                            track_quality[next_track_id] = frame_number
+                            next_track_id += 1
+                        except Exception as e:
+                            print(f"Error creating new track: {e}")
+                            continue
+
+                if frame_number % 30 == 0:
+                    clean_old_tracks()
+
+                side_by_side_frame = create_side_by_side_frame(
+                    frame_resized, filtered_frame, frame_number, len(current_detections), total_frames
+                )
+
+                try:
+                    write_success = out.write(side_by_side_frame)
+                    if not write_success:
+                        print(f"WARNING: Failed to write frame {frame_number}")
+                except Exception as e:
+                    print(f"ERROR writing frame {frame_number}: {e}")
+                    break
+
+                processing_time = (cv2.getTickCount() - start_time) / cv2.getTickFrequency()
+                processing_times.append(processing_time)
+
+                if frame_number % 100 == 0:
+                    try:
+                        fig, axes = plt.subplots(1, 1, figsize=(15, 6))
+                        rgb_combined = cv2.cvtColor(side_by_side_frame, cv2.COLOR_BGR2RGB)
+                        axes.imshow(rgb_combined)
+                        axes.set_title(f'High Intensity Glare Filtering - Frame {frame_number}')
+                        axes.axis('off')
+                        plt.tight_layout()
+                        plt.show()
+                        clear_output(wait=True)
+
+                        print(f"Frame {frame_number}: High intensity glare: {len(current_detections)}")
+                        if detection_stats['total_high_intensity'] > 0:
+                            avg_glare = detection_stats['total_high_intensity'] / frame_number
+                            print(f"Average high intensity glare per frame: {avg_glare:.1f}")
+                        print("-" * 60)
+                    except Exception as e:
+                        print(f"Display error: {e}")
+                        print(f"Frame {frame_number} - High intensity glare: {len(current_detections)}")
+
+    except Exception as e:
+        print(f"Error during processing: {e}")
+        import traceback
+        traceback.print_exc()
+        return
+    finally:
+        if 'cap' in locals():
+            cap.release()
+        if 'out' in locals():
+            out.release()
+
+        if os.path.exists(output_file):
+            file_size = os.path.getsize(output_file)
+            print(f"\nOUTPUT FILE CREATED SUCCESSFULLY!")
+            print(f"File: {output_file}")
+            print(f"Size: {file_size / (1024*1024):.2f} MB")
+        else:
+            print(f"\nERROR: Output file was not created: {output_file}")
+
+        if os.path.exists(csv_file):
+            csv_size = os.path.getsize(csv_file)
+            print(f"CSV file: {csv_file}")
+            print(f"CSV size: {csv_size / 1024:.2f} KB")
+
+        print(f"\nProcessing Complete - KF Accel Detect Filter")
+        print(f"Total frames processed: {frame_number}")
+        if processing_times:
+            print(f"Average processing time: {np.mean(processing_times):.3f}s per frame")
+
+        if detection_stats:
+            print(f"\nHigh Intensity Glare Statistics (>{detector.high_intensity_threshold}):")
+            print(f"  Total high intensity detections: {detection_stats['total_high_intensity']}")
+            print(f"  Frames with high intensity glare: {detection_stats['frames_with_glare']}")
+            if frame_number > 0:
+                print(f"   Average per frame: {detection_stats['total_high_intensity']/frame_number:.1f}")
+                glare_frame_percentage = (detection_stats['frames_with_glare'] / frame_number) * 100
+                print(f"  Percentage of frames with glare: {glare_frame_percentage:.1f}%")
+
+        if 'next_track_id' in locals():
+            print(f"Total unique high-intensity glare tracks: {next_track_id - 1}")
+
+if __name__ == "__main__":
+    main()
